@@ -87,3 +87,47 @@ w["week"] = (pd.to_datetime(w.ts) - pd.Timestamp("2026-09-28")).dt.days // 7 + 1
 t = w.groupby(["week", "g"]).size().unstack() / e.g.value_counts()
 t["lift_pct"] = 100 * (t.free_delivery / t.control - 1)
 print("\nNovelty check (night orders per assigned user by week)\n", t.round(4))
+
+# ---------- Margin (Q6, Q7) ----------
+# Cost sheet: net revenue = 22% of (GMV - discount) + delivery fee.
+# Night store cost: every night-enabled store, every night since launch, even with no orders.
+import json
+cost = json.load(open("cost_sheet.json"))
+pd.read_csv("cost_rider_by_hour.csv").to_sql("rider_cost", con, index=False)
+nights = (pd.Timestamp(pd.read_sql("SELECT MAX(date(ts)) d FROM clean", con).d[0]) - pd.Timestamp("2026-09-28")).days + 1
+con.execute(f"""CREATE TABLE m AS SELECT c.*,
+  {cost['gross_margin_on_goods']}*(gmv-discount)+delivery_fee-r.rider_cost_per_order-{cost['packaging_cost_per_order']} cm_var
+  FROM clean c JOIN rider_cost r ON r.hour=CAST(strftime('%H',c.ts) AS INTEGER)""")
+con.execute(f"""CREATE TABLE store_cost AS SELECT city, COUNT(*)*{nights}*{cost['night_store_cost_per_store_per_night_inr']} total
+  FROM stores WHERE night_enabled='True' GROUP BY city""")
+con.execute("""CREATE TABLE margin AS SELECT m.*, cm_var - COALESCE(CASE WHEN since_launch AND band='night'
+  THEN s.total/COUNT(*) OVER (PARTITION BY m.city, band, since_launch) END,0) cm FROM m JOIN store_cost s USING (city)""")
+show = lambda t, q: print(f"\n{t}\n{pd.read_sql(q, con).to_string(index=False)}")
+print("\nNights since launch:", nights)
+show("Q6 margin per order", "SELECT band, ROUND(AVG(cm),2) cm, ROUND(AVG(cm_var),2) before_store_cost, ROUND(SUM(cm)) total FROM margin WHERE since_launch GROUP BY band")
+show("Q7 night margin by city", "SELECT city, ROUND(AVG(cm),2) cm, ROUND(AVG(cm_var),2) before_store_cost, COUNT(*) orders FROM margin WHERE since_launch AND band='night' GROUP BY city ORDER BY cm")
+show("Check: if refunds also reduce revenue", f"SELECT band, ROUND(AVG(cm-{cost['gross_margin_on_goods']}*refund),2) cm FROM margin WHERE since_launch GROUP BY band")
+show("Night delivery fee by group", "SELECT experiment_group, ROUND(AVG(delivery_fee),2) fee, ROUND(AVG(cm_var),2) before_store_cost FROM margin JOIN experiment_assignment USING (customer_id) WHERE since_launch AND band='night' GROUP BY 1")
+
+v = pd.read_sql("SELECT customer_id, SUM(cm_var) s FROM margin WHERE since_launch AND band='night' GROUP BY 1", con)
+x = e.join(v.set_index("customer_id"), on="customer_id").fillna({"s": 0})
+print("\nNight margin per assigned user, before fixed store cost")
+compare("margin/user", x.assign(v=x.s))
+
+# ---------- File for the dashboard ----------
+d = pd.read_sql("""SELECT order_id, customer_id, store_id, city, band, gmv, ROUND(cm,2) cm,
+  CAST(delivered<=promised AS INTEGER) ontime, date(ts, '-6 days', 'weekday 1') week,
+  COALESCE(experiment_group,'none') grp FROM margin LEFT JOIN experiment_assignment USING (customer_id)""", con)
+d.to_csv("dashboard_data.csv.gz", index=False)
+
+# ---------- Scenario: everyone pays the night fee (estimate) ----------
+# Volume and margin per order behave like the control group; store cost stays fixed.
+u = pd.read_sql("""SELECT city, experiment_group g, COUNT(*) n, AVG(cm_var) v FROM margin
+  JOIN experiment_assignment USING (customer_id) WHERE since_launch AND band='night' GROUP BY 1,2""", con)
+users = e.g.value_counts()
+fixed = pd.read_sql("SELECT * FROM store_cost", con).set_index("city").total
+print("\nScenario: fee for everyone, margin per night order")
+for city, s in u.groupby("city"):
+    k = s.set_index("g").loc["control"]
+    orders = k.n / users["control"] * users.sum()
+    print(f"{city:10} {k.v - fixed[city]/orders:8.2f}   total {orders*k.v - fixed[city]:10.0f}")
